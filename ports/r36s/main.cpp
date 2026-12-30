@@ -393,6 +393,35 @@ static void chooseResolution(R36SHostConfig& config) {
     if (const char* ws = std::getenv("NFSU2_WIDESCREEN")) config.widescreen = std::atoi(ws) != 0;
 }
 
+#if defined(__linux__)
+// Pins this thread (and the threads it creates from here on) to the cores that suit the game.
+//   big.LITTLE (e.g. S922X: cores 0-1 A53, 2-5 A73): the fast cores only.
+//   Four equal cores (RK3326): cores 1..3, keeping core 0 for interrupts and the audio daemon.
+//   Anything else: left to the scheduler.
+static void pinGameThreads() {
+    const long count = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE);
+    std::vector<long> speed;
+    for (long cpu = 0; cpu < count; ++cpu) {
+        const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq";
+        long khz = 0;
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+            if (std::fscanf(f, "%ld", &khz) != 1) khz = 0;
+            std::fclose(f);
+        }
+        speed.push_back(khz);
+    }
+    if (speed.empty()) return;
+    const long fastest = *std::max_element(speed.begin(), speed.end());
+    const bool mixed = *std::min_element(speed.begin(), speed.end()) != fastest;
+    if (!mixed && count != 4) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (long cpu = mixed ? 0 : 1; cpu < count; ++cpu)
+        if (speed[cpu] == fastest) CPU_SET(cpu, &cpuset);
+    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+}
+#endif
+
 int main(int argc, char** argv) {
     R36SHostConfig config;
     config.gameDir = findGamePath(argc, argv);
@@ -500,14 +529,7 @@ int main(int argc, char** argv) {
     setD3D9Compatibility(true, 2);
 
 #if defined(__linux__)
-    // Rockchip RK3326 4x Cortex-A35 optimization:
-    // Pin worker threads to Cores 1..3, keeping Core 0 free for OS interrupts and audio daemon
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(1, &cpuset);
-    CPU_SET(2, &cpuset);
-    CPU_SET(3, &cpuset);
-    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+    pinGameThreads();
 #endif
 
     setD3D9HostWindow(static_cast<void*>(g_window));

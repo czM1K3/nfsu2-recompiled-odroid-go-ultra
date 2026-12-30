@@ -24,6 +24,35 @@ A native, high-performance static recompilation of **Need for Speed: Underground
 * **Cortex-A35 Math Optimizations**: Native replacements for `ftol2`, matrix transforms, and distance culling for smooth framerates on in-order RK3326 cores.
 * **PortMaster Gamepad Integration**: Preconfigured GPTK controls with analog steering, D-Pad navigation, and shortcut hotkeys.
 
+### Odroid Go Ultra (ROCKNIX)
+
+Tested on an Odroid Go Ultra (Amlogic S922X, 854×480) with ROCKNIX 20261201 and the v1.2 `SPEED2.EXE`.
+
+**Setup**
+
+1. **Switch the GPU driver to Panfrost** (ROCKNIX's default is `libmali`). With `libmali` the picture froze during races (the kernel logged `GPU fault` / `JOB_READ_FAULT` continuously), and the device hung or rebooted during testing.
+2. Install the port as in the Quick Start above. Check that `ports/nfsu2/` contains a binary (`nfsu2.aarch64.v12` for the v1.2 exe); without one the game does not start.
+3. Use a `NFSU2.sh` and binary that include the changes below. Release `v1.1.0` does not: build the binary with `python3 build.py <SPEED2.EXE>` (see [BUILD.md](BUILD.md)) and copy `ports/r36s/package/NFSU2.sh` to `ports/`.
+4. Add `NFSU2_ASPECT=4:3` to `ports/nfsu2/nfsu2.cfg`.
+
+**Changes made for this device**
+
+- `NFSU2.sh` forces the KMSDRM video and ALSA audio drivers only on a bare console. Under ROCKNIX's Sway compositor KMSDRM is unavailable ("`kmsdrm not available`").
+- `NFSU2.sh` no longer needs `sudo` when run as root, and calls PortMaster's `pm_platform_helper` to make the window fullscreen.
+- `NFSU2.sh` no longer forces maximum CPU/GPU clocks under a compositor.
+- `NFSU2.sh` no longer starts `gptokeyb`: the game reads the gamepad itself, so each press would arrive twice. Select + Start still quits.
+- Threads are pinned to the fastest cores on big.LITTLE chips. The fixed mask (cores 1–3) put the game on one slow and two fast cores of the S922X. Four equal cores (RK3326) behave as before.
+
+**Test results with Panfrost**
+
+Three quick races with the throttle held for about 40 seconds each ran at 30 FPS (the configured cap, `performance` graphics, 4:3) with no GPU fault, hang or crash.
+
+**Known issues**
+
+- One segfault at the title screen in 12 launches, cause unknown. Adding `export NFSU2_SEGV_TRACE=1` to `nfsu2.cfg` prints a backtrace to `ports/nfsu2/log.txt` if it happens again.
+- Widescreen mode (the default on this screen) pushes menus and the HUD partly off screen and shows stray "Event Handler" text, hence 4:3. A suspected, unconfirmed cause: `src/runtime/widescreen.c` overwrites constants that other code also reads.
+- Not tested: sound quality, steering, career mode, long sessions, 60 FPS.
+
 ---
 
 ## Upstream Project (Android & Windows)
