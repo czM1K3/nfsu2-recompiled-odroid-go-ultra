@@ -22,7 +22,8 @@ if [ -f "$controlfolder/control.txt" ]; then
   [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
   get_controls
 fi
-ESUDO="${ESUDO:-sudo}"
+# Run privileged writes directly when already root (ROCKNIX has no sudo).
+if [ "$(id -u)" = "0" ]; then SUDO=""; else SUDO="${ESUDO:-sudo}"; fi
 
 CURR_TTY="/dev/tty1"
 exec < "$CURR_TTY"
@@ -55,24 +56,28 @@ export DEVICE_ARCH="aarch64"
 export LD_LIBRARY_PATH="$GAMEDIR/libs:$LD_LIBRARY_PATH"
 [ -n "$sdl_controllerconfig" ] && export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 
-# R36S Mali-G31 ArkOS driver bindings
-export SDL_VIDEODRIVER=kmsdrm
-export SDL_AUDIODRIVER=alsa
-export ALSOFT_DRIVERS=alsa
+# Under a compositor (ROCKNIX with Sway) keep the system's SDL video and audio drivers: the compositor owns the
+# display, so KMSDRM is not available. On a bare console (ArkOS) drive the panel and the sound card directly.
+KMS=0
+if [ -z "$WAYLAND_DISPLAY" ] && [ -z "$DISPLAY" ]; then
+  KMS=1
+  export SDL_VIDEODRIVER=kmsdrm
+  export SDL_AUDIODRIVER=alsa
+  export ALSOFT_DRIVERS=alsa
+fi
 export SDL_VIDEO_GL_DRIVER=libGLESv2.so
 export SDL_VIDEO_EGL_DRIVER=libEGL.so
 export MESA_GL_VERSION_OVERRIDE=2.1
 export MESA_GLES_VERSION_OVERRIDE=2.0
 export MALLOC_CHECK_=0
 
-# Clocks: CPU, GPU (Mali) and memory controller (DMC) at their top step while the game runs. The RK3326
-# devfreq governors otherwise keep the GPU and DRAM clocks low, and this game is bound by CPU and memory.
-# The previous governors are restored on exit.
-SUDO="${ESUDO:-sudo}"
+# Clocks (bare console only): CPU, GPU (Mali) and memory controller (DMC) at their top step while the game runs.
+# The RK3326 devfreq governors otherwise keep the GPU and DRAM clocks low, and this game is bound by CPU and
+# memory. The previous governors are restored on exit. Under a compositor the firmware manages the clocks.
 CLOCK_STATE=""
 for gov in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor \
            /sys/class/devfreq/*/governor; do
-  [ -f "$gov" ] || continue
+  [ "$KMS" = "1" ] && [ -f "$gov" ] || continue
   old=$(cat "$gov" 2>/dev/null)
   echo performance | $SUDO tee "$gov" > /dev/null 2>&1 && CLOCK_STATE="$CLOCK_STATE $gov=$old"
 done
@@ -86,7 +91,7 @@ trap restore_clocks EXIT
 # R36S 1GB RAM Protection:
 # Free reclaimable page caches to maximize contiguous memory before launching
 sync
-echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
+echo 3 | $SUDO tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
 
 # Ensure safety swapfile to prevent OOM Killer from terminating the game during high texture loads
 SWAP_TOTAL=$(free -m | awk '/Swap:/ {print $2}')
@@ -96,7 +101,7 @@ if [ -z "$SWAP_TOTAL" ] || [ "$SWAP_TOTAL" -lt 256 ]; then
     dd if=/dev/zero of="$GAMEDIR/.swapfile" bs=1M count=512 status=none
     mkswap "$GAMEDIR/.swapfile" >/dev/null 2>&1
   fi
-  sudo swapon "$GAMEDIR/.swapfile" >/dev/null 2>&1 && SWAP_ADDED=1
+  $SUDO swapon "$GAMEDIR/.swapfile" >/dev/null 2>&1 && SWAP_ADDED=1
 fi
 
 # Verify game assets presence
@@ -151,8 +156,10 @@ fi
 # Unbind vtconsole to allow KMSDRM full access to DRM primary plane
 printf "\033c" > "$CURR_TTY" 2>/dev/null || true
 printf "\e[?25l" > "$CURR_TTY" 2>/dev/null || true
-echo 0 | sudo tee /sys/class/vtconsole/vtcon0/bind > /dev/null 2>&1 || true
-echo 0 | sudo tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
+if [ "$KMS" = "1" ]; then
+  echo 0 | $SUDO tee /sys/class/vtconsole/vtcon0/bind > /dev/null 2>&1 || true
+  echo 0 | $SUDO tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
+fi
 
 # ---------------------------------------------------------------------------
 # Graphics profile and frame-rate cap.
@@ -232,14 +239,14 @@ CAP_ARG="--cap60"; [ "$NFSU2_FPS" = "30" ] && CAP_ARG="--cap30"
 # Keep the previous run's log (a crash on one run is otherwise overwritten by the next launch)
 [ -f "$GAMEDIR/log.txt" ] && mv -f "$GAMEDIR/log.txt" "$GAMEDIR/log.prev.txt"
 
-# GPTOKEYB: START + SELECT exit shortcut.
-if [ -n "${GPTOKEYB:-}" ]; then
-  $GPTOKEYB "$BIN" -k &
-fi
+# No gptokeyb: the binary reads the pad through SDL (Select + Start quits), and gptokeyb's keyboard events would
+# make every press arrive twice.
 
 # Launch game: GLES 2.0 at the screen's native resolution (see Display above)
 LANG_ARG="--lang=$NFSU2_LANG"
 echo "[NFSU2] running $BIN" > "$GAMEDIR/log.txt"
+# PortMaster's per-firmware hook (on ROCKNIX it makes the window fullscreen under Sway)
+type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$GAMEDIR/$BIN" >/dev/null 2>&1
 "./$BIN" "$GAMEDIR/gamedata" $CAP_ARG $LANG_ARG >> "$GAMEDIR/log.txt" 2>&1
 EXIT_CODE=$?
 
@@ -247,14 +254,16 @@ EXIT_CODE=$?
 # after quitting): pending writes first, then the swap file this launcher enabled on the card.
 sync
 if [ -n "$SWAP_ADDED" ]; then
-  sudo swapoff "$GAMEDIR/.swapfile" >/dev/null 2>&1
+  $SUDO swapoff "$GAMEDIR/.swapfile" >/dev/null 2>&1
   sync
 fi
 
 # Restore console and services on exit
-echo 1 | sudo tee /sys/class/vtconsole/vtcon0/bind > /dev/null 2>&1 || true
-echo 1 | sudo tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
-$ESUDO systemctl restart oga_events >/dev/null 2>&1 &
+if [ "$KMS" = "1" ]; then
+  echo 1 | $SUDO tee /sys/class/vtconsole/vtcon0/bind > /dev/null 2>&1 || true
+  echo 1 | $SUDO tee /sys/class/vtconsole/vtcon1/bind > /dev/null 2>&1 || true
+fi
+$SUDO systemctl restart oga_events >/dev/null 2>&1 &
 printf "\033c" > "$CURR_TTY" 2>/dev/null || true
 printf "\e[?25h" > "$CURR_TTY" 2>/dev/null || true
 exit $EXIT_CODE
